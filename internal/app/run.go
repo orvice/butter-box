@@ -39,16 +39,12 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	})
 
 	mux := http.NewServeMux()
-	mux.Handle("GET /healthz", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"root":%q,"path":%q}`, cfg.Root, cfg.HTTPPath)
-	}))
-	mux.Handle(cfg.HTTPPath, WithBearerAuth(handler, cfg.Token))
+	registerCoreRoutes(mux, cfg, handler)
 
 	if cfg.PiWeb.Enabled {
-		mux.Handle("/", NewPiWebHandler(cfg.PiWeb))
 		StartPiWebProcess(ctx, logger, cfg.PiWeb)
 	}
+	var entries entryPoints
 
 	// One pi session manager serves the Pi API and the Linear integration,
 	// so both share the session cap and see each other's sessions.
@@ -67,6 +63,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 	if cfg.PiAPI.Enabled {
 		path, handler := pi.NewServiceHandler(manager)
 		mux.Handle(path, WithBearerAuth(handler, cfg.Token))
+		entries.piAPIPath = path
 	}
 
 	if cfg.Linear.Enabled {
@@ -110,7 +107,10 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 			cursorToken = cfg.Token
 		}
 		mux.Handle(path, WithBearerAuth(handler, cursorToken))
+		entries.cursorPath = path
 	}
+
+	mountAdmin(mux, cfg, entries)
 
 	httpServer := &http.Server{
 		Addr:    cfg.Addr,
@@ -128,6 +128,7 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		slog.Bool("pi_api_enabled", cfg.PiAPI.Enabled),
 		slog.Bool("cursor_api_enabled", cfg.Cursor.Enabled),
 		slog.Bool("linear_enabled", cfg.Linear.Enabled),
+		slog.Bool("admin_enabled", cfg.Admin.Password != ""),
 	)
 
 	errCh := make(chan error, 1)
@@ -152,5 +153,21 @@ func Run(ctx context.Context, logger *slog.Logger) error {
 		return ctx.Err()
 	case err := <-errCh:
 		return err
+	}
+}
+
+// registerCoreRoutes registers the routes that exist on every box: the health
+// check, the MCP endpoint and, when enabled, the Pi Web proxy at "/". The more
+// specific routes registered later (including /admin/) take precedence over
+// the proxy.
+func registerCoreRoutes(mux *http.ServeMux, cfg *Config, mcpHandler http.Handler) {
+	mux.Handle("GET /healthz", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"ok":true,"root":%q,"path":%q}`, cfg.Root, cfg.HTTPPath)
+	}))
+	mux.Handle(cfg.HTTPPath, WithBearerAuth(mcpHandler, cfg.Token))
+
+	if cfg.PiWeb.Enabled {
+		mux.Handle("/", NewPiWebHandler(cfg.PiWeb))
 	}
 }

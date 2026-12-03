@@ -117,6 +117,7 @@ For the Compose example above, the host-side file is `/tmp/sandbox-workspace/.en
 - `PI_WEB_ENABLED`: run [pi-web](https://github.com/agegr/pi-web) as a supervised child process and reverse-proxy it, default `false`
 - `PI_WEB_PASSWORD`: required when `PI_WEB_ENABLED` is set; enables pi-web's built-in HTTP Basic Auth (username is always `pi`)
 - `PI_WEB_PORT`: internal port pi-web listens on (loopback only), default `30141`
+- `ADMIN_PASSWORD`: enables the read-only [admin status page](#admin-status-page) at `/admin/` and is its own login password. Unset or blank leaves the page closed. It is never read from, or defaulted to, `PI_WEB_PASSWORD` or `MCP_AUTH_TOKEN`
 - `PI_API_ENABLED`: expose the ConnectRPC [pi session API](#pi-api) at `/butterbox.pi.v1.PiService/`, default `false`
 - `PI_API_MAX_SESSIONS`: cap on concurrently active pi session processes, default `8` (the short-lived process behind a session-less `GetAvailableModels` is not counted)
 - `PI_API_IDLE_TIMEOUT`: stop a session process after this much inactivity (Go duration, session file is kept and re-attached on next use), default `30m`
@@ -317,6 +318,68 @@ How a session runs:
 The three `/linear/*` routes are public: Linear and your browser have to reach them without the box bearer token. The webhook is authenticated by Linear's HMAC signature, and deliveries more than a minute old are rejected. The install route is gated by `LINEAR_INSTALL_SECRET`, and the OAuth callback by a single-use state. Expose only these routes publicly, not `/mcp` or the Pi API, and put TLS in front.
 
 **Security.** Anyone who can mention the app in your Linear workspace can make pi run commands on the box. That means the `butterbox` user's passwordless `sudo` and every CLI credential in its home directory. Treat Linear access to the app as shell access to the box.
+
+## Admin Status Page
+
+`/admin/` is a small, read-only status page for this one box: which local services are reachable, which agent CLIs are installed and whether they have local credentials, and what Pi is configured to use. It is a Go-rendered page in `internal/admin/` (templates and CSS embedded in the binary, no external requests, no separate frontend) and ships in the existing image. The UI is in Simplified Chinese.
+
+![Admin status page, 1440px](docs/screenshots/admin-desktop-1440.png)
+
+<img src="docs/screenshots/admin-mobile-390.png" alt="Admin status page, 390px" width="260"> <img src="docs/screenshots/admin-login-error-390.png" alt="Admin login with a wrong password, 390px" width="260">
+
+### Enabling it
+
+Set `ADMIN_PASSWORD` (put it in `/workspace/.env` or the container environment) and restart:
+
+```bash
+docker run --rm -p 8080:8080 \
+  -e MCP_AUTH_TOKEN=secret-token \
+  -e ADMIN_PASSWORD=another-long-random-password \
+  butter-box
+```
+
+Open `http://127.0.0.1:8080/admin/` (`/admin` redirects there). The page has its own password login and session cookie (`HttpOnly`, `SameSite=Strict`, `Secure` behind HTTPS, 12 hours, in memory). It does not share a session with Pi Web, does not accept the MCP bearer token, and never falls back to `PI_WEB_PASSWORD`; you may choose to set the same value for both, but it is configured separately. Repeated wrong passwords are rate-limited per client address. The page, the status endpoint (`GET /admin/api/status`, JSON) and the refresh endpoint all require the admin session. Terminate TLS in front of the box before exposing it.
+
+Without `ADMIN_PASSWORD` the page and all its routes answer `404`; they are still registered, so `/admin/` is never forwarded to Pi Web. `MCP_HTTP_PATH` cannot be `/admin` or under `/admin/`. The root page, `/mcp`, `/healthz` and the Pi, Cursor and Linear routes behave as before.
+
+The build version comes from `-ldflags "-X github.com/orvice/butter-box/internal/admin.BuildVersion=..."` (the Dockerfile's `BUILD_VERSION` build argument, set to the commit by the publish workflow), then from the VCS revision Go embeds, and shows `未知` when neither exists.
+
+### What it shows
+
+Every check is local and read-only. A check never calls a remote service, starts a session, runs a tool, installs or refreshes anything, or verifies a credential. There is no polling: it runs when the page loads and when you press 刷新状态. If a refresh fails, the previous result stays on screen with a notice.
+
+**本机服务** lists Pi Web, Pi API, Box MCP, Cursor API and Linear Agent with their purpose. The state comes from this instance's effective configuration and the routes it actually registered:
+
+| State | Meaning |
+|---|---|
+| 登录页可访问 | An unauthenticated request to the entry answered with a page (Pi Web only; one bare `GET` to `127.0.0.1:<PI_WEB_PORT>`, no credentials, redirects not followed). |
+| 入口要求认证 | The entry is served and rejects callers without credentials (bearer token, or a webhook signature for Linear). A 401 means "protected", not "healthy". |
+| 未发现入口 | This instance does not serve it, for example the Cursor API when `CURSOR_API_ENABLED` is off. It is a configuration state, not a fault. Cursor CLI can be installed while the Cursor API is off. |
+| 无法判断 | A local check gave no usable answer (connection refused, timeout, 404 or 5xx from Pi Web). A 404 alone does not show a fault. |
+
+Box MCP expands to show what other agents can do on this box (**其他 Agent → 这台 Box**): the `ReadFile`, `WriteFile` and `ExecCommand` tools and the `exec_task` prompt. There is no run or test button. This is the opposite direction of the MCP servers Pi is configured to call.
+
+**CLI 清单** covers Pi, Codex, Cursor CLI, OpenCode (Agent CLI) and `gh`, `glab`, `gog` (服务 CLI). Each is found on `PATH` and asked for its version with a fixed `--version` argument (`gog` also tries `version`) with no shell, a 5 second timeout, a minimal environment (no credentials, update checks switched off where the CLI documents it) and capped output. Only a parsed version token is kept; command output is never returned. A missing CLI shows 未安装 and `—`.
+
+The 本机认证 column says only what is configured on this machine, never whether the remote accepts it:
+
+| State | Meaning |
+|---|---|
+| 已配置 · 未验证 | A local credential exists (a credentials file or an API key variable). It has not been checked against the remote. |
+| 未配置 | Every local place the CLI reads credentials from is empty or absent. Shown only when that is reliable. |
+| 无法判断 | There is no reliable side-effect-free local check, the config is unreadable, or the CLI did not run (timeout or error). |
+
+The checks look at file presence and size without reading credentials into the page: Pi `auth.json` or provider API-key variables; Codex `auth.json` or `OPENAI_API_KEY`; Cursor CLI `~/.config/cursor/auth.json` or `CURSOR_API_KEY`; OpenCode `auth.json` or provider variables; `gh` `hosts.yml` or token variables; `glab` `config.yml` token or token variables. Config that can hide credentials elsewhere (Pi `models.json`, Codex `config.toml`, an OpenCode config, a `glab` config without a token) yields 无法判断 rather than 未配置. `gog` keeps tokens in the platform keyring, which cannot be checked without running it, so it always shows 无法判断. `PI_BIN` selects the Pi executable that is checked.
+
+The **值得关注** counts (未安装, 认证未配置, 无法判断) are computed from this check's CLI results. The header shows the ButterBox build version, the Pi Web version (read from its installed `package.json`, or `未知`), and the time of the last check, with a **返回 Pi Web** link when Pi Web is enabled.
+
+**Pi 工具配置** is a view of Pi's user-level configuration (`$PI_CODING_AGENT_DIR`, default `~/.pi/agent`) and is labelled "仅显示配置；未验证当前会话是否加载。" It lists the names of the MCP servers in `mcp.json` (with 禁用 for `enabled: false`) and Pi's tools from `settings.json` `defaultTools` with their configured enabled state, resolved by Pi's documented rules. It never shows MCP URLs, commands, arguments, headers, environment, keys or the raw configuration; those fields are never read. It does not start Pi, connect to an MCP server or run a tool, and it ignores project-level `.pi/` files. An empty MCP list and an unreadable file each have their own state.
+
+The page offers no CLI upgrade, login, or MCP or service start/stop.
+
+### Verification
+
+`go test ./internal/admin ./internal/app` covers this feature with fixtures and fakes, with no real accounts, keys or network: closed-by-default routing and no fall-through to Pi Web, login and session behavior (wrong passwords, Pi Web credentials and the MCP token do not work), the seven CLI states, timeout/failure/unreadable paths, secret filtering for CLI output and Pi configuration, the five service states, refresh failure keeping the last result, and unchanged existing routes.
 
 ## MCP Server JSON Example
 

@@ -84,6 +84,8 @@ jobs:
           # reusing layers produced by an earlier build.
           no-cache: ${{ github.event_name == 'schedule' }}
           pull: true
+          build-args: |
+            BUILD_VERSION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

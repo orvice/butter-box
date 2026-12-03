@@ -1,0 +1,142 @@
+{{define "dashboard"}}<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>ButterBox / 工作机状态</title>
+  <link rel="stylesheet" href="/admin/assets/admin.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-row">
+        <div class="title">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="2.5" y="4.5" width="15" height="11" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M2.5 8.5H17.5" stroke="currentColor" stroke-width="1.4"/><rect x="7" y="11" width="6" height="1.6" rx="0.8" fill="currentColor"/></svg>
+          <span class="brand-name">ButterBox</span>
+          <span class="sep" aria-hidden="true">/</span>
+          <h1>工作机状态<span class="only-mobile"> · 只读检查</span></h1>
+        </div>
+        <div class="actions">
+          {{if .PiWebEnabled}}<a class="link-back" href="/">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+            <span>返回 Pi Web</span></a>{{else}}<span class="link-back is-off" title="Pi Web 未启用">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+            <span>返回 Pi Web</span></span>{{end}}
+          <form method="post" action="/admin/logout" class="inline"><button type="submit" class="btn-quiet">退出</button></form>
+          <button type="button" id="refresh-btn" class="btn-primary" data-label="刷新状态">
+            <svg id="refresh-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></svg>
+            <span id="refresh-label">刷新状态</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main id="dash-main">
+    <div id="notice" role="status" aria-live="polite">{{if .Notice}}{{template "notice" .Notice}}{{end}}</div>
+    <div id="dash">{{template "content" .}}</div>
+  </main>
+  <script src="/admin/assets/admin.js" defer></script>
+</body>
+</html>{{end}}
+
+{{define "notice"}}<div class="notice">
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18v.5"/></svg>
+  <span>{{.}}</span></div>{{end}}
+
+{{define "content"}}{{with .S}}
+<section class="meta" aria-label="版本与检查时间">
+  <div class="meta-versions">
+    <span class="muted">构建版本</span><span class="mono">{{.Build}}</span>
+    <span class="dot" aria-hidden="true">·</span>
+    <span class="muted">Pi Web 版本</span><span class="mono">{{.PiWebVersion}}</span>
+    <span class="dot only-desktop" aria-hidden="true">·</span>
+    <span class="muted only-desktop">只读检查</span>
+  </div>
+  <div class="meta-time"><span class="muted">上次检查时间</span>
+    <time class="mono" id="last-checked-time" datetime="{{.CheckedAt.Format "2006-01-02T15:04:05Z07:00"}}"><span class="only-desktop">{{.CheckedAt.Format "2006-01-02 "}}</span>{{.CheckedAt.Format "15:04:05"}}</time></div>
+</section>
+
+<section class="attention" aria-label="值得关注">
+  <span class="attention-title">值得关注</span>
+  <span class="attention-rule" aria-hidden="true"></span>
+  {{if .Attention.Total}}<div class="attention-items">
+    {{if .Attention.NotInstalled}}<span class="att"><span class="att-n mono">{{printf "%02d" .Attention.NotInstalled}}</span><span>未安装</span></span>{{end}}
+    {{if .Attention.NotConfigured}}<span class="att"><span class="att-n mono">{{printf "%02d" .Attention.NotConfigured}}</span><span>认证未配置</span></span>{{end}}
+    {{if .Attention.Unknown}}<span class="att"><span class="att-n mono">{{printf "%02d" .Attention.Unknown}}</span><span>无法判断</span></span>{{end}}
+  </div>{{else}}<span class="att-none">暂无需要关注的项</span>{{end}}
+</section>
+
+<div class="grid">
+  <section class="panel area-services" aria-labelledby="services-title">
+    <div class="panel-head">
+      <div class="panel-title"><span class="idx mono"><span class="only-desktop">02</span><span class="only-mobile">01</span></span><span class="sep" aria-hidden="true">/</span><h2 id="services-title">本机服务</h2></div>
+      <span class="count mono">{{len .Services}} 项</span>
+    </div>
+    <div class="rows">
+      {{range .Services}}{{if .Direction}}
+      <details class="row-detail" open>
+        <summary>
+          <span class="row-main"><span class="row-name">{{.Name}}</span><svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg><span class="row-purpose">{{.Purpose}}</span></span>
+          <span class="pill st-{{.State}}" role="status"><span class="pill-dot" aria-hidden="true"></span><span>{{.Label}}</span></span>
+        </summary>
+        <div class="detail">
+          <span class="detail-label">{{.Direction}}</span>
+          <div class="chips">{{range .Tools}}<span class="chip mono">{{.}}</span>{{end}}</div>
+          {{if .Prompts}}<div class="detail-line"><span class="muted">提示模板</span>{{range .Prompts}}<span class="chip mono">{{.}}</span>{{end}}</div>{{end}}
+        </div>
+      </details>
+      {{else}}
+      <div class="row">
+        <span class="row-main"><span class="row-name">{{.Name}}</span><span class="row-purpose">{{.Purpose}}</span></span>
+        <span class="pill st-{{.State}}" role="status"><span class="pill-dot" aria-hidden="true"></span><span>{{.Label}}</span></span>
+      </div>
+      {{end}}{{end}}
+    </div>
+    <p class="panel-foot">仅检查本机入口，不调用模型或工具。</p>
+  </section>
+
+  <section class="panel area-cli" aria-labelledby="cli-title">
+    <div class="panel-head">
+      <div class="panel-title"><span class="idx mono"><span class="only-desktop">01</span><span class="only-mobile">02</span></span><span class="sep" aria-hidden="true">/</span><h2 id="cli-title">CLI 清单</h2></div>
+      <span class="count mono">{{len .CLIs}} 项</span>
+    </div>
+    <table class="cli-table">
+      <thead><tr><th scope="col">名称</th><th scope="col">版本</th><th scope="col">本机认证</th></tr></thead>
+      <tbody>
+        {{$group := ""}}{{range .CLIs}}
+        {{if ne .Group $group}}{{$group = .Group}}<tr class="group-row"><th colspan="3" scope="colgroup">{{.Group}}</th></tr>{{end}}
+        <tr>
+          <td class="cli-name">{{.Name}}</td>
+          <td class="mono ver{{if not .Installed}} ver-missing{{end}}">{{if .Installed}}{{.Version}}{{else}}未安装{{end}}</td>
+          <td>{{if .Installed}}<span class="pill au-{{.Auth}}" role="status"><span class="pill-dot" aria-hidden="true"></span><span>{{.AuthLabel}}</span></span>{{else}}<span class="muted" aria-label="无认证状态">—</span>{{end}}</td>
+        </tr>{{end}}
+      </tbody>
+    </table>
+    <p class="panel-foot">认证状态基于本机检查，不验证远端。</p>
+  </section>
+
+  <section class="panel area-pi" aria-labelledby="pi-title">
+    <div class="panel-head">
+      <div class="panel-title"><span class="idx mono">03</span><span class="sep" aria-hidden="true">/</span><h2 id="pi-title">Pi 工具配置</h2></div>
+    </div>
+    <div class="pi-body">
+      <div class="pi-block">
+        <span class="detail-label">Pi → 外部 MCP 服务</span>
+        {{if eq .Pi.MCPRead "unreadable"}}<p class="empty">无法读取 Pi 的 MCP 配置。</p>
+        {{else if not .Pi.MCP}}<p class="empty">未配置 MCP 服务。</p>
+        {{else}}<ul class="chips">{{range .Pi.MCP}}<li class="chip mono{{if not .Enabled}} is-off{{end}}">{{.Name}}{{if not .Enabled}}<span class="chip-state">禁用</span>{{end}}</li>{{end}}</ul>{{end}}
+      </div>
+      <div class="pi-block pi-tools">
+        <span class="detail-label">内置工具</span>
+        {{if eq .Pi.ToolsRead "unreadable"}}<p class="empty">无法读取 Pi 的工具配置。</p>
+        {{else}}<div class="chips">{{range .Pi.Tools}}<span class="chip tool{{if not .Enabled}} is-off{{end}}"><span class="mono">{{.Name}}</span><span class="chip-state">{{if .Enabled}}启用{{else}}禁用{{end}}</span></span>{{end}}</div>
+        {{if eq .Pi.ToolsRead "missing"}}<p class="empty small">未找到 settings.json，按 Pi 默认值显示。</p>{{end}}{{end}}
+      </div>
+    </div>
+    <p class="panel-foot">仅显示配置；未验证当前会话是否加载。</p>
+  </section>
+</div>
+{{else}}
+<section class="empty-state"><p>尚无检查结果。点击「刷新状态」重试。</p></section>
+{{end}}{{end}}

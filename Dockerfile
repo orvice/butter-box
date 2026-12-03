@@ -7,7 +7,12 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 go build -o /out/butter-box .
+# BUILD_VERSION is shown on the /admin/ page; without it the page falls back to
+# the VCS revision embedded by Go, then to "未知".
+ARG BUILD_VERSION=
+RUN CGO_ENABLED=0 go build \
+	-ldflags "-X github.com/orvice/butter-box/internal/admin.BuildVersion=${BUILD_VERSION}" \
+	-o /out/butter-box .
 
 FROM ubuntu:24.04
 
