@@ -128,3 +128,56 @@ func TestLoadConfig_LinearRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_AdminPassword(t *testing.T) {
+	t.Setenv("MCP_AUTH_TOKEN", "box-token")
+
+	// Unset: the admin page stays closed, whatever Pi Web is configured with.
+	t.Setenv("ADMIN_PASSWORD", "")
+	t.Setenv("PI_WEB_ENABLED", "true")
+	t.Setenv("PI_WEB_PASSWORD", "pi-web-password")
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Admin.Password != "" {
+		t.Errorf("Admin.Password = %q, must not fall back to PI_WEB_PASSWORD or the MCP token", cfg.Admin.Password)
+	}
+
+	t.Setenv("ADMIN_PASSWORD", "  admin-secret  ")
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Admin.Password != "admin-secret" || cfg.PiWeb.Password != "pi-web-password" {
+		t.Errorf("passwords = %q / %q", cfg.Admin.Password, cfg.PiWeb.Password)
+	}
+}
+
+func TestLoadConfig_MCPPathAndAdmin(t *testing.T) {
+	t.Setenv("MCP_AUTH_TOKEN", "box-token")
+
+	// Admin off: every earlier MCP_HTTP_PATH keeps working, /admin included.
+	t.Setenv("ADMIN_PASSWORD", "")
+	for _, path := range []string{"/admin", "/admin/", "/admin/mcp", "/mcp", "/administrator"} {
+		t.Setenv("MCP_HTTP_PATH", path)
+		if _, err := LoadConfig(); err != nil {
+			t.Errorf("admin off, MCP_HTTP_PATH=%q: %v", path, err)
+		}
+	}
+
+	// Admin on: only the exact routes the page registers collide.
+	t.Setenv("ADMIN_PASSWORD", "admin-secret")
+	for _, path := range []string{"/admin", "/admin/"} {
+		t.Setenv("MCP_HTTP_PATH", path)
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "ADMIN_PASSWORD") {
+			t.Errorf("admin on, MCP_HTTP_PATH=%q: err = %v, want a collision error", path, err)
+		}
+	}
+	for _, path := range []string{"/admin/mcp", "/mcp", "/administrator", "/api/admin"} {
+		t.Setenv("MCP_HTTP_PATH", path)
+		if _, err := LoadConfig(); err != nil {
+			t.Errorf("admin on, MCP_HTTP_PATH=%q: %v", path, err)
+		}
+	}
+}

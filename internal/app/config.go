@@ -30,6 +30,14 @@ type Config struct {
 	PiAPI        PiAPIConfig
 	Cursor       CursorAPIConfig
 	Linear       LinearConfig
+	Admin        AdminConfig
+}
+
+// AdminConfig configures the read-only /admin/ status page. It has its own
+// password: it never reads PI_WEB_PASSWORD or MCP_AUTH_TOKEN, and an empty
+// password leaves the page disabled.
+type AdminConfig struct {
+	Password string
 }
 
 type PiWebConfig struct {
@@ -111,6 +119,11 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 
+	adminPassword := strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))
+	if adminPassword != "" && collidesWithAdmin(httpPath) {
+		return nil, fmt.Errorf("MCP_HTTP_PATH %q collides with the /admin/ status page; choose another path or unset ADMIN_PASSWORD", httpPath)
+	}
+
 	token := strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN"))
 	if token == "" {
 		return nil, errors.New("MCP_AUTH_TOKEN is required: refusing to run with an unauthenticated MCP endpoint and Pi API")
@@ -128,7 +141,16 @@ func LoadConfig() (*Config, error) {
 		PiAPI:        piAPI,
 		Cursor:       cursorAPI,
 		Linear:       linear,
+		Admin:        AdminConfig{Password: adminPassword},
 	}, nil
+}
+
+// collidesWithAdmin reports whether path is exactly one of the two routes the
+// admin page registers. Deeper paths such as /admin/mcp do not collide: the
+// more specific pattern wins. An existing deployment that uses /admin for MCP
+// keeps working as long as ADMIN_PASSWORD stays unset.
+func collidesWithAdmin(path string) bool {
+	return path == "/admin" || path == "/admin/"
 }
 
 // loadPiAPIConfig reads the pi session manager settings; managerNeeded
