@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -390,17 +392,75 @@ func TestLimiterRecovers(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	l := newLimiter(func() time.Time { return now })
 	for i := 0; i < maxFailures; i++ {
-		l.failure("a")
+		if !l.reserve("a") {
+			t.Fatalf("attempt %d should be allowed", i+1)
+		}
 	}
-	if l.allowed("a") {
+	if l.reserve("a") {
 		t.Fatal("should be locked")
 	}
-	if !l.allowed("b") {
+	if !l.reserve("b") {
 		t.Fatal("other clients are unaffected")
 	}
 	now = now.Add(lockDuration + time.Second)
-	if !l.allowed("a") {
+	if !l.reserve("a") {
 		t.Fatal("lock should expire")
+	}
+	// A successful login clears the count.
+	l.success("a")
+	for i := 0; i < maxFailures; i++ {
+		if !l.reserve("a") {
+			t.Fatalf("after success, attempt %d should be allowed", i+1)
+		}
+	}
+}
+
+// Concurrent guesses cannot exceed the limit: the slot is taken before the
+// password is checked.
+func TestLimiterBoundsConcurrentAttempts(t *testing.T) {
+	l := newLimiter(time.Now)
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if l.reserve("attacker") {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := allowed.Load(); got != maxFailures {
+		t.Errorf("%d of 200 concurrent attempts were allowed, want %d", got, maxFailures)
+	}
+}
+
+func TestConcurrentWrongPasswordsAreBounded(t *testing.T) {
+	f := newFixture(t, adminPassword)
+	var unauthorized, limited atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			switch f.do("POST", "/admin/login", url.Values{"password": {"guess"}}).Code {
+			case http.StatusUnauthorized:
+				unauthorized.Add(1)
+			case http.StatusTooManyRequests:
+				limited.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if unauthorized.Load() != maxFailures || limited.Load() != 100-maxFailures {
+		t.Errorf("401s=%d 429s=%d, want %d and %d", unauthorized.Load(), limited.Load(), maxFailures, 100-maxFailures)
 	}
 }
 
@@ -582,5 +642,100 @@ func TestConcurrentRefreshesAreCoalesced(t *testing.T) {
 	defer mu.Unlock()
 	if calls != 1 {
 		t.Errorf("collected %d times for 4 simultaneous refreshes, want 1", calls)
+	}
+}
+
+// A check that hangs holds no lock: other requests still get the last result,
+// and a request waiting on the hung check gives up when it is cancelled.
+func TestHungCheckDoesNotBlockOtherRequests(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	gate := make(chan struct{})
+	started := make(chan struct{}, 4)
+	src := sourceFunc(func(context.Context) (*Snapshot, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n > 1 {
+			started <- struct{}{}
+			<-gate
+		}
+		return &Snapshot{CheckedAt: time.Now(), Build: "build-" + strconv.Itoa(n), PiWebVersion: Unknown, Pi: PiConfig{MCPRead: ConfigOK, ToolsRead: ConfigOK}}, nil
+	})
+	mux := http.NewServeMux()
+	Mount(mux, Options{Password: adminPassword, Source: src})
+	f := &fixture{mux: mux, src: &fakeSource{}, fallback: new(int)}
+	cookie := f.login(t)
+
+	// First load succeeds and is remembered.
+	if body := f.do("GET", "/admin/", nil, cookie).Body.String(); !strings.Contains(body, "build-1") {
+		t.Fatal("first load failed")
+	}
+
+	// A refresh starts and hangs.
+	ctx, cancel := context.WithCancel(context.Background())
+	refreshDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest("POST", "/admin/refresh", nil).WithContext(ctx)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		refreshDone <- rec.Code
+	}()
+	<-started
+
+	// Other requests are not stuck behind it and see the previous result.
+	apiDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { apiDone <- f.do("GET", "/admin/api/status", nil, cookie) }()
+	select {
+	case rec := <-apiDone:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "build-1") {
+			t.Errorf("api/status during a hung check = %d %s", rec.Code, rec.Body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("api/status blocked behind a hung check")
+	}
+
+	// Cancelling the waiting request releases it.
+	cancel()
+	select {
+	case code := <-refreshDone:
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("cancelled refresh = %d, want 503", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a cancelled request kept waiting for the check")
+	}
+
+	// A page load waits for the same in-flight check, not a second one, and
+	// shows the previous result with a notice if it is cancelled too.
+	pageCtx, pageCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer pageCancel()
+	req := httptest.NewRequest("GET", "/admin/", nil).WithContext(pageCtx)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if body := rec.Body.String(); !strings.Contains(body, "build-1") || !strings.Contains(body, "刷新失败，正在显示上次检查结果") {
+		t.Errorf("page during a hung check:\n%s", body)
+	}
+	mu.Lock()
+	if calls != 2 {
+		t.Errorf("source called %d times, want 2 (waiters join the running check)", calls)
+	}
+	mu.Unlock()
+
+	// When the check finally finishes, the next load shows it.
+	close(gate)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		body := f.do("GET", "/admin/", nil, cookie).Body.String()
+		if strings.Contains(body, "build-2") && !strings.Contains(body, "刷新失败") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("recovered page never showed the new result:\n%s", body)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

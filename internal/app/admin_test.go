@@ -304,3 +304,29 @@ func TestAdminRefreshUsesOnlyLocalObservations(t *testing.T) {
 		}
 	}
 }
+
+// A deployment that already serves MCP at /admin or /admin/ keeps working
+// while ADMIN_PASSWORD is unset: no route is added and nothing panics.
+func TestLegacyMCPPathAtAdminStillWorks(t *testing.T) {
+	for _, path := range []string{"/admin", "/admin/"} {
+		f := newRoutes(t, &Config{HTTPPath: path}, true)
+
+		if rec := f.get(path); rec.Code != http.StatusUnauthorized || f.mcpHits.Load() != 0 {
+			t.Errorf("%s without token = %d", path, rec.Code)
+		}
+		if rec := f.get(path, "Authorization", "Bearer box-token"); rec.Code != http.StatusOK || f.mcpHits.Load() != 1 {
+			t.Errorf("%s with token = %d (hits %d)", path, rec.Code, f.mcpHits.Load())
+		}
+		if f.piWeb.Load() != 0 {
+			t.Errorf("%s: MCP requests were proxied to Pi Web", path)
+		}
+	}
+	// A longer MCP path under /admin/ coexists with the (enabled) admin page.
+	f := newRoutes(t, &Config{HTTPPath: "/admin/mcp", Admin: AdminConfig{Password: "admin-pass"}}, true)
+	if rec := f.get("/admin/mcp", "Authorization", "Bearer box-token"); rec.Code != http.StatusOK || f.mcpHits.Load() != 1 {
+		t.Errorf("/admin/mcp with token = %d", rec.Code)
+	}
+	if rec := f.get("/admin/"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "管理密码") {
+		t.Errorf("/admin/ = %d", rec.Code)
+	}
+}

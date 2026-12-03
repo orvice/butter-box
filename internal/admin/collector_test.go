@@ -190,7 +190,7 @@ func TestCollectCancelledIsError(t *testing.T) {
 // Cursor CLI installed while the Cursor API is off is a valid combination,
 // and each service state maps independently.
 func TestCollectServiceStates(t *testing.T) {
-	prober := &fakeProber{codes: map[int]int{30141: 401}}
+	prober := &fakeProber{results: map[int]ProbeResult{30141: {Status: 401}}}
 	c := baseCollector(t.TempDir(), &fakeRunner{out: map[string]string{"/fake/bin/agent": "2026.12.02-8b70b6c"}}, prober, "agent")
 	c.Services = []ServiceSpec{
 		{ID: "pi-web", Name: "Pi Web", Purpose: "浏览器工作台", Path: "/", Registered: true, LoopbackPort: 30141},
@@ -243,37 +243,71 @@ func TestCollectServiceStates(t *testing.T) {
 }
 
 func TestObserveServiceMapping(t *testing.T) {
+	pw := ServiceSpec{Registered: true, LoopbackPort: 1}
 	tests := []struct {
 		name  string
 		spec  ServiceSpec
-		code  int
+		res   ProbeResult
 		err   error
 		want  EntryState
+		label string
 		probe bool
 	}{
-		{"not registered", ServiceSpec{Registered: false, Auth: AuthBearer}, 0, nil, EntryNotFound, false},
-		{"bearer", ServiceSpec{Registered: true, Auth: AuthBearer}, 0, nil, EntryRequiresAuth, false},
-		{"signature", ServiceSpec{Registered: true, Auth: AuthSignature}, 0, nil, EntryRequiresAuth, false},
-		{"no auth info", ServiceSpec{Registered: true}, 0, nil, EntryUnknown, false},
-		{"loopback 200 is a login page", ServiceSpec{Registered: true, LoopbackPort: 1}, 200, nil, EntryLoginPage, true},
-		{"loopback redirect is a login page", ServiceSpec{Registered: true, LoopbackPort: 1}, 302, nil, EntryLoginPage, true},
-		{"loopback 401 requires auth", ServiceSpec{Registered: true, LoopbackPort: 1}, 401, nil, EntryRequiresAuth, true},
-		{"loopback 403 requires auth", ServiceSpec{Registered: true, LoopbackPort: 1}, 403, nil, EntryRequiresAuth, true},
-		{"loopback 404 does not say it is broken", ServiceSpec{Registered: true, LoopbackPort: 1}, 404, nil, EntryUnknown, true},
-		{"loopback 500 is unknown", ServiceSpec{Registered: true, LoopbackPort: 1}, 500, nil, EntryUnknown, true},
-		{"loopback refused is unknown", ServiceSpec{Registered: true, LoopbackPort: 1}, 0, errors.New("refused"), EntryUnknown, true},
-		{"disabled Pi Web is never probed", ServiceSpec{Registered: false, LoopbackPort: 1}, 200, nil, EntryNotFound, false},
+		{"not registered", ServiceSpec{Registered: false, Auth: AuthBearer}, ProbeResult{}, nil, EntryNotFound, "未发现入口", false},
+		{"bearer", ServiceSpec{Registered: true, Auth: AuthBearer}, ProbeResult{}, nil, EntryRequiresAuth, "入口要求认证", false},
+		{"signature", ServiceSpec{Registered: true, Auth: AuthSignature}, ProbeResult{}, nil, EntryRequiresAuth, "入口要求认证", false},
+		{"no auth info", ServiceSpec{Registered: true}, ProbeResult{}, nil, EntryUnknown, "无法判断", false},
+		{"disabled Pi Web is never probed", ServiceSpec{Registered: false, LoopbackPort: 1}, ProbeResult{Status: 200}, nil, EntryNotFound, "未发现入口", false},
+		// Pi Web: the label claims no more than the evidence.
+		{"2xx with a password field", pw, ProbeResult{Status: 200, LoginForm: true}, nil, EntryLoginPage, "登录页可访问", true},
+		{"2xx without one is only a response", pw, ProbeResult{Status: 200}, nil, EntryResponds, "入口响应", true},
+		{"redirect to a login path", pw, ProbeResult{Status: 302, Location: "/login?next=/"}, nil, EntryLoginRedirect, "跳转至登录", true},
+		{"redirect to a login URL on loopback", pw, ProbeResult{Status: 302, Location: "http://127.0.0.1:30141/auth/signin"}, nil, EntryLoginRedirect, "跳转至登录", true},
+		{"redirect elsewhere on this host", pw, ProbeResult{Status: 301, Location: "/app/"}, nil, EntryResponds, "入口响应", true},
+		{"redirect to an external login is not claimed", pw, ProbeResult{Status: 302, Location: "https://sso.example.com/login"}, nil, EntryResponds, "入口响应", true},
+		{"401 requires auth", pw, ProbeResult{Status: 401}, nil, EntryRequiresAuth, "入口要求认证", true},
+		{"403 requires auth", pw, ProbeResult{Status: 403}, nil, EntryRequiresAuth, "入口要求认证", true},
+		{"404 does not say it is broken", pw, ProbeResult{Status: 404}, nil, EntryUnknown, "无法判断", true},
+		{"500 is unknown", pw, ProbeResult{Status: 500}, nil, EntryUnknown, "无法判断", true},
+		{"refused is unknown", pw, ProbeResult{}, errors.New("refused"), EntryUnknown, "无法判断", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &fakeProber{codes: map[int]int{1: tc.code}, errs: map[int]error{1: tc.err}}
+			p := &fakeProber{results: map[int]ProbeResult{1: tc.res}, errs: map[int]error{1: tc.err}}
 			got := observeService(context.Background(), tc.spec, p)
-			if got.State != tc.want {
-				t.Errorf("state = %q, want %q", got.State, tc.want)
+			if got.State != tc.want || got.Label != tc.label {
+				t.Errorf("state = %q (%s), want %q (%s)", got.State, got.Label, tc.want, tc.label)
 			}
 			if probed := len(p.ports) > 0; probed != tc.probe {
 				t.Errorf("probed = %v, want %v", probed, tc.probe)
 			}
 		})
+	}
+}
+
+// A check that cannot finish by its deadline fails as a whole, even when the
+// stall is in a file read or the Pi Web lookup rather than a CLI probe.
+func TestCollectDeadlineCoversEverything(t *testing.T) {
+	old := collectTimeout
+	collectTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { collectTimeout = old })
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	c := baseCollector(t.TempDir(), &fakeRunner{}, &fakeProber{})
+	c.LookPath = func(name string) (string, error) {
+		if name == "pi-web" {
+			<-release // the version lookup hangs
+		}
+		return "", errors.New("not found")
+	}
+
+	start := time.Now()
+	snap, err := c.Collect(context.Background())
+	if err == nil || snap != nil {
+		t.Fatalf("got %v, %v; want a deadline error", snap, err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("Collect took %s, the deadline did not apply", elapsed)
 	}
 }

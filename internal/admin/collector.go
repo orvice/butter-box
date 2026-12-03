@@ -8,8 +8,9 @@ import (
 	"time"
 )
 
-// collectTimeout bounds one whole status check.
-const collectTimeout = 15 * time.Second
+// collectTimeout bounds one whole status check. It is a variable only so
+// tests can shorten it.
+var collectTimeout = 15 * time.Second
 
 // Collector gathers a Snapshot from the local machine. Zero-value fields use
 // the real environment; tests substitute fakes.
@@ -58,7 +59,11 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 
 	clis := make([]CLIStatus, len(specs))
 	services := make([]ServiceStatus, len(cc.Services))
-	var wg sync.WaitGroup
+	var (
+		piConfig PiConfig
+		piWebVer string
+		wg       sync.WaitGroup
+	)
 	for i, spec := range specs {
 		wg.Add(1)
 		go func() {
@@ -73,20 +78,42 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 			services[i] = observeService(ctx, spec, cc.Prober)
 		}()
 	}
-	wg.Wait()
+	// File reads run beside the probes, under the same deadline: a read that
+	// hangs (a stalled mount, say) cannot hold the check past it.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		piConfig = readPiConfig(cc.Getenv, env.home)
+	}()
+	go func() {
+		defer wg.Done()
+		piWebVer = piWebVersion(cc.LookPath)
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// The results are incomplete, so report the failure and let the page
+		// keep the previous check. Stragglers finish on their own and write
+		// only to variables nothing reads any more.
+		return nil, ctx.Err()
+	}
 	if err := ctx.Err(); err != nil {
-		// A cancelled check would mislabel everything as unknown; report the
-		// failure so the page keeps the previous result.
 		return nil, err
 	}
 
 	return &Snapshot{
 		CheckedAt:    cc.Now(),
 		Build:        buildVersion(),
-		PiWebVersion: piWebVersion(cc.LookPath),
+		PiWebVersion: piWebVer,
 		CLIs:         clis,
 		Services:     services,
-		Pi:           readPiConfig(cc.Getenv, env.home),
+		Pi:           piConfig,
 		Attention:    attentionOf(clis),
 	}, nil
 }

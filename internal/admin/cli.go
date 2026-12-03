@@ -3,8 +3,8 @@ package admin
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,92 +242,230 @@ func (e *authEnv) xdgData(parts ...string) string {
 	return filepath.Join(append([]string{e.home, ".local", "share"}, parts...)...)
 }
 
-type fileKind int
+// credState is what a local credential file says.
+type credState int
 
 const (
-	fileAbsent fileKind = iota
-	fileEmpty           // exists, but holds nothing that could be a credential
-	filePresent
-	fileError // could not tell (permissions, not a regular file, ...)
+	// credAbsent: the file does not exist.
+	credAbsent credState = iota
+	// credEmpty: the file exists and is recognizably empty (for example `{}`
+	// or a pretty-printed empty object).
+	credEmpty
+	// credFound: the file holds at least one credential entry.
+	credFound
+	// credUnknown: unreadable, not a regular file, malformed, or a structure
+	// that is not recognized.
+	credUnknown
 )
 
-// credentialFile reports whether path is a non-trivial regular file without
-// reading it, so credential contents never enter memory. `{}` and empty
-// files count as empty.
-func credentialFile(path string) fileKind {
+// jsonObject reads a small credential file as a JSON object, keeping only the
+// top-level members as raw values. The values are inspected for emptiness and
+// then dropped; they are never returned or logged.
+func jsonObject(path string) (map[string]json.RawMessage, credState) {
 	if path == "" {
-		return fileError
+		return nil, credUnknown // the directory is not known
 	}
-	info, err := os.Stat(path)
+	data, err := readRegular(path, maxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fileAbsent
+			return nil, credAbsent
 		}
-		return fileError
+		return nil, credUnknown
 	}
-	if !info.Mode().IsRegular() {
-		return fileError
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, credUnknown
 	}
-	if info.Size() <= 2 {
-		return fileEmpty
-	}
-	return filePresent
+	return obj, credEmpty
 }
 
-// existsKind reports whether path exists at all.
-func existsKind(path string) fileKind {
+// blank reports whether a raw JSON value holds nothing: null, "", an empty
+// object or an empty array, however it is formatted.
+func blank(raw json.RawMessage) bool {
+	switch strings.TrimSpace(string(raw)) {
+	case "", "null", `""`:
+		return true
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) == nil {
+		return len(obj) == 0
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw, &arr) == nil {
+		return len(arr) == 0
+	}
+	return false
+}
+
+// nonBlankString reports whether raw is a JSON string with content.
+func nonBlankString(raw json.RawMessage) bool {
+	var s string
+	return json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != ""
+}
+
+// hasMember reports whether raw is an object with at least one non-blank member.
+func hasMember(raw json.RawMessage) bool {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	for _, v := range obj {
+		if !blank(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// providerCredentials reads an `auth.json` shaped as { "<provider>": { ...credential... } }
+// (Pi, OpenCode).
+func providerCredentials(path string) credState {
+	obj, st := jsonObject(path)
+	if st != credEmpty {
+		return st
+	}
+	for _, v := range obj {
+		if blank(v) {
+			continue
+		}
+		if hasMember(v) {
+			return credFound
+		}
+		return credUnknown // a non-empty entry of a shape we do not know
+	}
+	return credEmpty
+}
+
+// codexCredentials reads Codex's auth.json: an API key, or a tokens object.
+func codexCredentials(path string) credState {
+	obj, st := jsonObject(path)
+	if st != credEmpty {
+		return st
+	}
+	if k, ok := obj["OPENAI_API_KEY"]; ok && nonBlankString(k) {
+		return credFound
+	}
+	if t, ok := obj["tokens"]; ok && hasMember(t) {
+		return credFound
+	}
+	for _, v := range obj {
+		if !blank(v) {
+			// Metadata only (for example a refresh timestamp), or a shape we
+			// do not know: not evidence either way.
+			return credUnknown
+		}
+	}
+	return credEmpty
+}
+
+// cursorCredentials reads the Cursor CLI's auth.json: access or refresh token.
+func cursorCredentials(path string) credState {
+	obj, st := jsonObject(path)
+	if st != credEmpty {
+		return st
+	}
+	for _, key := range []string{"accessToken", "refreshToken"} {
+		if v, ok := obj[key]; ok && nonBlankString(v) {
+			return credFound
+		}
+	}
+	for _, v := range obj {
+		if !blank(v) {
+			return credUnknown
+		}
+	}
+	return credEmpty
+}
+
+// piModelsHaveKey reports whether Pi's models.json gives any provider an
+// inline apiKey (which may itself be a variable name or a command).
+func piModelsHaveKey(path string) credState {
 	if path == "" {
-		return fileError
+		return credUnknown
+	}
+	data, err := readRegular(path, maxConfigBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return credAbsent
+		}
+		return credUnknown
+	}
+	var cfg struct {
+		Providers map[string]struct {
+			APIKey string `json:"apiKey"`
+		} `json:"providers"`
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return credUnknown
+	}
+	for _, p := range cfg.Providers {
+		if strings.TrimSpace(p.APIKey) != "" {
+			return credFound
+		}
+	}
+	return credEmpty
+}
+
+// fileExists reports whether path exists: credAbsent, credFound, or
+// credUnknown when that cannot be told.
+func fileExists(path string) credState {
+	if path == "" {
+		return credUnknown
 	}
 	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fileAbsent
+			return credAbsent
 		}
-		return fileError
+		return credUnknown
 	}
-	return filePresent
+	return credFound
 }
 
-// providerKeys are API-key variables for the model providers Pi and OpenCode
-// can read from the environment. Only their presence is checked.
+// providerKeys are API-key and token variables that Pi documents (providers.md)
+// plus the common ones OpenCode reads. Only their presence is checked, and
+// only as positive evidence: the list can never be complete (Pi also accepts
+// ambient cloud credentials, for example), so an empty environment never
+// proves that nothing is configured.
 var providerKeys = []string{
-	"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-	"GOOGLE_GENERATIVE_AI_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY",
-	"XAI_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY", "CEREBRAS_API_KEY",
-	"AZURE_OPENAI_API_KEY", "ZAI_API_KEY", "MOONSHOT_API_KEY",
+	"ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN",
+	"ANT_LING_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "NVIDIA_API_KEY",
+	"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY",
+	"COPILOT_GITHUB_TOKEN", "MISTRAL_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY",
+	"XAI_API_KEY", "OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "ZAI_API_KEY",
+	"ZAI_CODING_CN_API_KEY", "OPENCODE_API_KEY", "RADIUS_API_KEY",
+	"TYPESAFE_API_KEY", "HF_TOKEN", "FIREWORKS_API_KEY", "TOGETHER_API_KEY",
+	"BASETEN_API_KEY", "KIMI_API_KEY", "META_API_KEY", "MINIMAX_API_KEY",
+	"MINIMAX_CN_API_KEY", "MOONSHOT_API_KEY", "QWEN_TOKEN_PLAN_API_KEY",
+	"QWEN_TOKEN_PLAN_CN_API_KEY", "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+	"XIAOMI_TOKEN_PLAN_AMS_API_KEY", "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+	"AZURE_OPENAI_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "AWS_PROFILE",
 }
 
-// authPi: credentials live in <agent-dir>/auth.json or provider variables.
-// Without either, models.json may still point at keyless or inline-key
-// providers, so only a missing models.json makes "not configured" reliable.
+// authPi: positive evidence is a credential in <agent-dir>/auth.json, an
+// inline apiKey in models.json, or a documented provider variable. Pi also
+// takes ambient cloud credentials, workload identity and `!command` keys, so
+// finding none of that never proves "not configured": it is 无法判断.
 func authPi(e *authEnv) AuthState {
 	dir := e.override("PI_CODING_AGENT_DIR")
 	if dir == "" {
 		dir = e.homePath(".pi", "agent")
 	}
-	if dir == "" {
-		return AuthUnknown
-	}
-	switch credentialFile(filepath.Join(dir, "auth.json")) {
-	case filePresent:
-		return AuthConfiguredUnverified
-	case fileError:
-		return AuthUnknown
+	if dir != "" {
+		if providerCredentials(filepath.Join(dir, "auth.json")) == credFound ||
+			piModelsHaveKey(filepath.Join(dir, "models.json")) == credFound {
+			return AuthConfiguredUnverified
+		}
 	}
 	if e.has(providerKeys...) {
 		return AuthConfiguredUnverified
 	}
-	switch existsKind(filepath.Join(dir, "models.json")) {
-	case fileAbsent:
-		return AuthNotConfigured
-	default:
-		return AuthUnknown
-	}
+	return AuthUnknown
 }
 
-// authCodex: auth.json under CODEX_HOME, or an API key variable. A config
-// file can select a custom provider or keyring storage, which cannot be
-// judged locally.
+// authCodex: a credential in auth.json under CODEX_HOME, or an API key
+// variable. "Not configured" needs auth.json to be absent or recognizably
+// empty and no config.toml (which can select keyring storage or a custom
+// provider).
 func authCodex(e *authEnv) AuthState {
 	dir := e.override("CODEX_HOME")
 	if dir == "" {
@@ -336,21 +474,17 @@ func authCodex(e *authEnv) AuthState {
 	if dir == "" {
 		return AuthUnknown
 	}
-	switch credentialFile(filepath.Join(dir, "auth.json")) {
-	case filePresent:
-		return AuthConfiguredUnverified
-	case fileError:
-		return AuthUnknown
-	}
-	if e.has("OPENAI_API_KEY", "CODEX_API_KEY") {
+	st := codexCredentials(filepath.Join(dir, "auth.json"))
+	if st == credFound || e.has("OPENAI_API_KEY", "CODEX_API_KEY") {
 		return AuthConfiguredUnverified
 	}
-	switch existsKind(filepath.Join(dir, "config.toml")) {
-	case fileAbsent:
-		return AuthNotConfigured
-	default:
+	if st == credUnknown {
 		return AuthUnknown
 	}
+	if fileExists(filepath.Join(dir, "config.toml")) != credAbsent {
+		return AuthUnknown
+	}
+	return AuthNotConfigured
 }
 
 // authCursor: `agent login` writes auth.json under the XDG config dir;
@@ -359,35 +493,24 @@ func authCursor(e *authEnv) AuthState {
 	if e.has("CURSOR_API_KEY", "CURSOR_AUTH_TOKEN") {
 		return AuthConfiguredUnverified
 	}
-	switch credentialFile(e.xdgConfig("cursor", "auth.json")) {
-	case filePresent:
+	switch cursorCredentials(e.xdgConfig("cursor", "auth.json")) {
+	case credFound:
 		return AuthConfiguredUnverified
-	case fileAbsent, fileEmpty:
+	case credAbsent, credEmpty:
 		return AuthNotConfigured
 	default:
 		return AuthUnknown
 	}
 }
 
-// authOpenCode: auth.json in the XDG data dir, or provider variables; a
-// config file can add providers that cannot be judged locally.
+// authOpenCode: a credential in the XDG data dir's auth.json, or a provider
+// variable. OpenCode reads far more providers from the environment and its
+// config than can be listed, so anything else is 无法判断.
 func authOpenCode(e *authEnv) AuthState {
-	switch credentialFile(e.xdgData("opencode", "auth.json")) {
-	case filePresent:
-		return AuthConfiguredUnverified
-	case fileError:
-		return AuthUnknown
-	}
-	if e.has(providerKeys...) {
+	if providerCredentials(e.xdgData("opencode", "auth.json")) == credFound || e.has(providerKeys...) {
 		return AuthConfiguredUnverified
 	}
-	for _, name := range []string{"opencode.json", "opencode.jsonc", "config.json"} {
-		switch existsKind(e.xdgConfig("opencode", name)) {
-		case filePresent, fileError:
-			return AuthUnknown
-		}
-	}
-	return AuthNotConfigured
+	return AuthUnknown
 }
 
 var hostKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.\-]*:\s*$`)
@@ -460,11 +583,6 @@ func authGog(*authEnv) AuthState { return AuthUnknown }
 // readSmall reads a small text file for scanning. Callers only look at its
 // structure and never return any part of it.
 func readSmall(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 256<<10))
+	data, err := readRegular(path, 256<<10)
 	return string(data), err
 }

@@ -40,20 +40,20 @@ func (f *fakeRunner) Run(ctx context.Context, path string, args []string) (strin
 }
 
 type fakeProber struct {
-	mu    sync.Mutex
-	codes map[int]int
-	errs  map[int]error
-	ports []int
+	mu      sync.Mutex
+	results map[int]ProbeResult
+	errs    map[int]error
+	ports   []int
 }
 
-func (f *fakeProber) Probe(_ context.Context, port int) (int, error) {
+func (f *fakeProber) Probe(_ context.Context, port int) (ProbeResult, error) {
 	f.mu.Lock()
 	f.ports = append(f.ports, port)
 	f.mu.Unlock()
 	if err := f.errs[port]; err != nil {
-		return 0, err
+		return ProbeResult{}, err
 	}
-	return f.codes[port], nil
+	return f.results[port], nil
 }
 
 // installed makes LookPath find exactly the named commands under /fake/bin.

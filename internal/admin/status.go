@@ -45,8 +45,15 @@ func (a AuthState) Label() string {
 type EntryState string
 
 const (
-	// EntryLoginPage means an unauthenticated request was answered with a page.
+	// EntryLoginPage means an unauthenticated request was answered with a page
+	// that has a password field.
 	EntryLoginPage EntryState = "login_page"
+	// EntryLoginRedirect means an unauthenticated request was redirected to a
+	// login path on this host. The redirect is not followed.
+	EntryLoginRedirect EntryState = "login_redirect"
+	// EntryResponds means the entry answered 2xx/3xx and nothing more is known
+	// about what it served.
+	EntryResponds EntryState = "responds"
 	// EntryRequiresAuth means the entry point rejects unauthenticated callers.
 	// It does not say the service behind it is healthy.
 	EntryRequiresAuth EntryState = "requires_auth"
@@ -61,6 +68,10 @@ func (e EntryState) Label() string {
 	switch e {
 	case EntryLoginPage:
 		return "登录页可访问"
+	case EntryLoginRedirect:
+		return "跳转至登录"
+	case EntryResponds:
+		return "入口响应"
 	case EntryRequiresAuth:
 		return "入口要求认证"
 	case EntryNotFound:

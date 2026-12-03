@@ -2,12 +2,15 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -36,7 +39,14 @@ func TestParseVersion(t *testing.T) {
 }
 
 func TestAuthChecks(t *testing.T) {
-	const secret = "{\"k\":\"" + secretMarker + "\"}"
+	// Fixtures follow the real file shapes with made-up values.
+	const (
+		piAuth      = `{"openrouter":{"type":"api_key","key":"` + secretMarker + `"}}`
+		codexAuth   = `{"OPENAI_API_KEY":null,"tokens":{"id_token":"` + secretMarker + `","access_token":"` + secretMarker + `"},"last_refresh":"2026-12-01T00:00:00Z"}`
+		cursorAuth  = `{"accessToken":"` + secretMarker + `","refreshToken":"` + secretMarker + `"}`
+		openCodeAut = `{"anthropic":{"type":"api","key":"` + secretMarker + `"}}`
+		prettyEmpty = "{\n}\n"
+	)
 	tests := []struct {
 		name  string
 		auth  func(*authEnv) AuthState
@@ -44,28 +54,48 @@ func TestAuthChecks(t *testing.T) {
 		env   map[string]string
 		want  AuthState
 	}{
-		// Pi
-		{"pi auth.json", authPi, map[string]string{".pi/agent/auth.json": secret}, nil, AuthConfiguredUnverified},
-		{"pi empty auth.json and nothing else", authPi, map[string]string{".pi/agent/auth.json": "{}"}, nil, AuthNotConfigured},
-		{"pi provider env", authPi, nil, map[string]string{"ANTHROPIC_API_KEY": "x"}, AuthConfiguredUnverified},
-		{"pi nothing", authPi, nil, nil, AuthNotConfigured},
-		{"pi custom providers only", authPi, map[string]string{".pi/agent/models.json": "{\"providers\":{}}"}, nil, AuthUnknown},
-		{"pi custom agent dir", authPi, map[string]string{"alt/auth.json": secret}, map[string]string{"PI_CODING_AGENT_DIR": "@HOME/alt"}, AuthConfiguredUnverified},
+		// Pi: configured on positive evidence only; otherwise unknown.
+		{"pi auth.json", authPi, map[string]string{".pi/agent/auth.json": piAuth}, nil, AuthConfiguredUnverified},
+		{"pi auth.json, pretty-printed", authPi, map[string]string{".pi/agent/auth.json": "{\n  \"openrouter\": {\n    \"type\": \"api_key\",\n    \"key\": \"k\"\n  }\n}\n"}, nil, AuthConfiguredUnverified},
+		{"pi empty auth.json is not evidence", authPi, map[string]string{".pi/agent/auth.json": "{}"}, nil, AuthUnknown},
+		{"pi pretty-printed empty auth.json is not evidence", authPi, map[string]string{".pi/agent/auth.json": prettyEmpty}, nil, AuthUnknown},
+		{"pi entry with no credential is not evidence", authPi, map[string]string{".pi/agent/auth.json": `{"openrouter":{}}`}, nil, AuthUnknown},
+		{"pi malformed auth.json", authPi, map[string]string{".pi/agent/auth.json": "{not json"}, nil, AuthUnknown},
+		{"pi models.json inline apiKey", authPi, map[string]string{".pi/agent/models.json": `{"providers":{"any":{"api":"openai-completions","apiKey":"k","baseUrl":"http://x","models":[]}}}`}, nil, AuthConfiguredUnverified},
+		{"pi models.json without keys", authPi, map[string]string{".pi/agent/models.json": `{"providers":{"x":{"modelOverrides":{}}}}`}, nil, AuthUnknown},
+		{"pi nothing is not 'not configured'", authPi, nil, nil, AuthUnknown},
+		{"pi ANTHROPIC_API_KEY", authPi, nil, map[string]string{"ANTHROPIC_API_KEY": "x"}, AuthConfiguredUnverified},
+		{"pi ANTHROPIC_AUTH_TOKEN", authPi, nil, map[string]string{"ANTHROPIC_AUTH_TOKEN": "x"}, AuthConfiguredUnverified},
+		{"pi ANTHROPIC_OAUTH_TOKEN", authPi, nil, map[string]string{"ANTHROPIC_OAUTH_TOKEN": "x"}, AuthConfiguredUnverified},
+		{"pi COPILOT_GITHUB_TOKEN", authPi, nil, map[string]string{"COPILOT_GITHUB_TOKEN": "x"}, AuthConfiguredUnverified},
+		{"pi blank variable is not evidence", authPi, nil, map[string]string{"ANTHROPIC_API_KEY": "  "}, AuthUnknown},
+		{"pi custom agent dir", authPi, map[string]string{"alt/auth.json": piAuth}, map[string]string{"PI_CODING_AGENT_DIR": "@HOME/alt"}, AuthConfiguredUnverified},
 		// Codex
-		{"codex auth.json", authCodex, map[string]string{".codex/auth.json": secret}, nil, AuthConfiguredUnverified},
-		{"codex api key", authCodex, nil, map[string]string{"OPENAI_API_KEY": "x"}, AuthConfiguredUnverified},
+		{"codex tokens", authCodex, map[string]string{".codex/auth.json": codexAuth}, nil, AuthConfiguredUnverified},
+		{"codex api key in auth.json", authCodex, map[string]string{".codex/auth.json": `{"OPENAI_API_KEY":"` + secretMarker + `"}`}, nil, AuthConfiguredUnverified},
+		{"codex api key env", authCodex, nil, map[string]string{"OPENAI_API_KEY": "x"}, AuthConfiguredUnverified},
 		{"codex config only", authCodex, map[string]string{".codex/config.toml": "x=1"}, nil, AuthUnknown},
 		{"codex nothing", authCodex, nil, nil, AuthNotConfigured},
+		{"codex null key and no tokens", authCodex, map[string]string{".codex/auth.json": `{"OPENAI_API_KEY":null}`}, nil, AuthNotConfigured},
+		{"codex pretty-printed empty", authCodex, map[string]string{".codex/auth.json": prettyEmpty}, nil, AuthNotConfigured},
+		{"codex metadata only", authCodex, map[string]string{".codex/auth.json": `{"last_refresh":"2026-12-01T00:00:00Z"}`}, nil, AuthUnknown},
 		// Cursor CLI
-		{"cursor auth.json", authCursor, map[string]string{".config/cursor/auth.json": secret}, nil, AuthConfiguredUnverified},
+		{"cursor auth.json", authCursor, map[string]string{".config/cursor/auth.json": cursorAuth}, nil, AuthConfiguredUnverified},
 		{"cursor api key", authCursor, nil, map[string]string{"CURSOR_API_KEY": "x"}, AuthConfiguredUnverified},
 		{"cursor nothing", authCursor, nil, nil, AuthNotConfigured},
-		{"cursor xdg", authCursor, map[string]string{"xdg/cursor/auth.json": secret}, map[string]string{"XDG_CONFIG_HOME": "@HOME/xdg"}, AuthConfiguredUnverified},
-		// OpenCode
-		{"opencode auth.json", authOpenCode, map[string]string{".local/share/opencode/auth.json": secret}, nil, AuthConfiguredUnverified},
+		{"cursor empty auth.json", authCursor, map[string]string{".config/cursor/auth.json": "{}"}, nil, AuthNotConfigured},
+		{"cursor pretty-printed empty auth.json", authCursor, map[string]string{".config/cursor/auth.json": prettyEmpty}, nil, AuthNotConfigured},
+		{"cursor blank tokens", authCursor, map[string]string{".config/cursor/auth.json": `{"accessToken":"","refreshToken":""}`}, nil, AuthNotConfigured},
+		{"cursor unrecognized structure", authCursor, map[string]string{".config/cursor/auth.json": `{"session":"opaque"}`}, nil, AuthUnknown},
+		{"cursor malformed", authCursor, map[string]string{".config/cursor/auth.json": "<<<"}, nil, AuthUnknown},
+		{"cursor xdg", authCursor, map[string]string{"xdg/cursor/auth.json": cursorAuth}, map[string]string{"XDG_CONFIG_HOME": "@HOME/xdg"}, AuthConfiguredUnverified},
+		{"cursor auth.json is a directory", authCursor, map[string]string{".config/cursor/auth.json/x": "x"}, nil, AuthUnknown},
+		// OpenCode: positive evidence only.
+		{"opencode auth.json", authOpenCode, map[string]string{".local/share/opencode/auth.json": openCodeAut}, nil, AuthConfiguredUnverified},
 		{"opencode provider env", authOpenCode, nil, map[string]string{"OPENROUTER_API_KEY": "x"}, AuthConfiguredUnverified},
+		{"opencode empty auth.json", authOpenCode, map[string]string{".local/share/opencode/auth.json": "{}"}, nil, AuthUnknown},
 		{"opencode config only", authOpenCode, map[string]string{".config/opencode/opencode.json": "{}"}, nil, AuthUnknown},
-		{"opencode nothing", authOpenCode, nil, nil, AuthNotConfigured},
+		{"opencode nothing", authOpenCode, nil, nil, AuthUnknown},
 		// gh
 		{"gh hosts.yml", authGH, map[string]string{".config/gh/hosts.yml": "github.com:\n    user: u\n"}, nil, AuthConfiguredUnverified},
 		{"gh token env", authGH, nil, map[string]string{"GH_TOKEN": "x"}, AuthConfiguredUnverified},
@@ -97,22 +127,54 @@ func TestAuthChecks(t *testing.T) {
 	}
 }
 
-// An unreadable config never becomes "not configured".
-func TestAuthUnreadableIsUnknown(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permissions are not enforced for root")
+// A FIFO or other non-regular file is refused without opening it, so a
+// configuration path that points at one cannot stall a check.
+func TestReadRegularRefusesNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := dir + "/fifo"
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
 	}
-	home := t.TempDir()
-	writeFile(t, home+"/.config/gh/hosts.yml", "github.com:\n")
-	if err := os.Chmod(home+"/.config/gh/hosts.yml", 0); err != nil {
-		t.Fatal(err)
+	done := make(chan error, 1)
+	go func() { _, err := readRegular(fifo, 1024); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a FIFO was read")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reading a FIFO blocked")
 	}
-	if got := authGH(newAuthEnv(envOf(map[string]string{"HOME": home}))); got != AuthUnknown {
-		t.Errorf("unreadable hosts.yml = %q, want unknown", got)
+
+	if _, err := readRegular(dir, 1024); err == nil {
+		t.Error("a directory was read")
 	}
-	// Unknown home directory: nothing can be judged.
-	if got := authCursor(&authEnv{getenv: envOf(nil)}); got != AuthUnknown {
-		t.Errorf("no home = %q, want unknown", got)
+	if _, err := readRegular(dir+"/missing", 1024); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing file error = %v, want ErrNotExist", err)
+	}
+	writeFile(t, dir+"/big", strings.Repeat("x", 2048))
+	if _, err := readRegular(dir+"/big", 1024); err == nil {
+		t.Error("an oversized file was read")
+	}
+	writeFile(t, dir+"/ok", "hello")
+	if data, err := readRegular(dir+"/ok", 1024); err != nil || string(data) != "hello" {
+		t.Errorf("ok file = %q, %v", data, err)
+	}
+
+	// The same guards cover the Pi configuration and the pi-web package file.
+	writeFile(t, dir+"/.pi/agent/settings.json", `{"defaultTools":["read"]}`)
+	if err := syscall.Mkfifo(dir+"/.pi/agent/mcp.json", 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	cfgDone := make(chan PiConfig, 1)
+	go func() { cfgDone <- readPiConfig(envOf(nil), dir) }()
+	select {
+	case cfg := <-cfgDone:
+		if cfg.MCPRead != ConfigUnreadable {
+			t.Errorf("FIFO mcp.json = %q, want unreadable", cfg.MCPRead)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("readPiConfig blocked on a FIFO")
 	}
 }
 
@@ -152,32 +214,60 @@ func TestExecRunnerEnvironmentAndTimeout(t *testing.T) {
 func TestLoopbackProber(t *testing.T) {
 	var gotAuth, gotCookie atomic.Value
 	var hits atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		gotAuth.Store(r.Header.Get("Authorization"))
 		gotCookie.Store(r.Header.Get("Cookie"))
-		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/login", http.StatusFound)
-			return
+		if r.URL.Path != "/" {
+			t.Errorf("redirect was followed to %s", r.URL.Path)
 		}
-		t.Errorf("redirect was followed to %s", r.URL.Path)
-	}))
-	defer target.Close()
-	_, port, _ := net.SplitHostPort(strings.TrimPrefix(target.URL, "http://"))
-	var p int
-	for _, c := range port {
-		p = p*10 + int(c-'0')
+		http.Redirect(w, r, "/login", http.StatusFound)
+	})
+	redirecting := httptest.NewServer(mux)
+	defer redirecting.Close()
+
+	probe := func(srv *httptest.Server) (ProbeResult, error) {
+		_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+		p, _ := strconv.Atoi(port)
+		return loopbackProber{}.Probe(context.Background(), p)
 	}
 
-	code, err := loopbackProber{}.Probe(context.Background(), p)
-	if err != nil || code != http.StatusFound {
-		t.Fatalf("Probe = %d, %v; want 302", code, err)
+	res, err := probe(redirecting)
+	if err != nil || res.Status != http.StatusFound || res.Location != "/login" || res.LoginForm {
+		t.Fatalf("redirect probe = %+v, %v", res, err)
 	}
 	if hits.Load() != 1 {
-		t.Errorf("hits = %d, want 1", hits.Load())
+		t.Errorf("hits = %d, want 1 (redirect must not be followed)", hits.Load())
 	}
 	if a, c := gotAuth.Load(), gotCookie.Load(); a != "" || c != "" {
 		t.Errorf("probe sent credentials: auth=%q cookie=%q", a, c)
+	}
+
+	serve := func(ctype, body string, status int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", ctype)
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	for _, tc := range []struct {
+		name, ctype, body string
+		status            int
+		want              bool
+	}{
+		{"html with a password field", "text/html; charset=utf-8", `<form><input type="password" name="p"></form>`, 200, true},
+		{"single quotes, any case", "text/html", `<INPUT class=x TYPE='Password'>`, 200, true},
+		{"html without one", "text/html", `<h1>workbench</h1><input type="text">`, 200, false},
+		{"json is not inspected", "application/json", `{"html":"<input type=password>"}`, 200, false},
+		{"401 page", "text/html", `<input type="password">`, 401, false},
+	} {
+		srv := serve(tc.ctype, tc.body, tc.status)
+		res, err := probe(srv)
+		srv.Close()
+		if err != nil || res.LoginForm != tc.want || res.Status != tc.status {
+			t.Errorf("%s: %+v, %v; want LoginForm=%v", tc.name, res, err, tc.want)
+		}
 	}
 
 	// Nothing listening: an error, which maps to "unknown".

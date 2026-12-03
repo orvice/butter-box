@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"html/template"
@@ -46,9 +47,19 @@ type handler struct {
 	limit    *limiter
 	tmpl     *template.Template
 
-	mu      sync.Mutex // serializes checks; guards last
+	mu      sync.Mutex // guards last, lastErr and flight; never held while checking
 	last    *Snapshot
 	lastErr bool
+	flight  *flight
+}
+
+// flight is one status check in progress. Requests that arrive while it runs
+// wait for it instead of starting another, and each waits only as long as its
+// own request lives.
+type flight struct {
+	done chan struct{}
+	snap *Snapshot
+	ok   bool
 }
 
 func newHandler(opts Options) *handler {
@@ -158,7 +169,7 @@ func (h *handler) index(w http.ResponseWriter, r *http.Request) {
 		h.render(w, http.StatusOK, "login", loginView{})
 		return
 	}
-	snap, failed := h.check(r)
+	snap, failed := h.check(r.Context())
 	h.render(w, http.StatusOK, "dashboard", h.view(snap, failed))
 }
 
@@ -174,23 +185,51 @@ func (h *handler) view(snap *Snapshot, failed bool) dashView {
 	return v
 }
 
-// check runs a fresh check. A concurrent caller that waited for another
-// check reuses its result instead of running again. On failure the previous
-// snapshot, if any, is returned with failed set.
-func (h *handler) check(r *http.Request) (snap *Snapshot, failed bool) {
-	started := h.now()
+// check returns the result of a status check, starting one unless another is
+// already running. The check runs on its own goroutine with a context that
+// outlives any single request, so a client that disconnects (or a request
+// that gives up) never cancels a check other requests are waiting for, and no
+// lock is held while it runs: a waiting request that is cancelled returns at
+// once with the last snapshot. On failure the previous snapshot, if any, is
+// returned with failed set.
+func (h *handler) check(ctx context.Context) (snap *Snapshot, failed bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.last != nil && !h.lastErr && h.last.CheckedAt.After(started) {
-		return h.last, false
+	f := h.flight
+	if f == nil {
+		f = &flight{done: make(chan struct{})}
+		h.flight = f
+		go h.runCheck(f)
 	}
-	next, err := h.source.Collect(r.Context())
+	h.mu.Unlock()
+
+	select {
+	case <-f.done:
+		if f.ok {
+			return f.snap, false
+		}
+	case <-ctx.Done():
+	}
+	return h.lastSnapshot(), true
+}
+
+func (h *handler) runCheck(f *flight) {
+	next, err := h.source.Collect(context.Background())
+	h.mu.Lock()
 	if err != nil || next == nil {
 		h.lastErr = true
-		return h.last, true
+	} else {
+		h.last, h.lastErr = next, false
+		f.snap, f.ok = next, true
 	}
-	h.last, h.lastErr = next, false
-	return next, false
+	h.flight = nil
+	h.mu.Unlock()
+	close(f.done)
+}
+
+func (h *handler) lastSnapshot() *Snapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.last
 }
 
 func (h *handler) login(w http.ResponseWriter, r *http.Request) {
@@ -199,7 +238,9 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := clientKey(r)
-	if !h.limit.allowed(key) {
+	// Reserve an attempt before checking the password so concurrent guesses
+	// cannot all slip in between the check and the failure being recorded.
+	if !h.limit.reserve(key) {
 		w.Header().Set("Retry-After", "60")
 		h.render(w, http.StatusTooManyRequests, "login", loginView{Error: "尝试次数过多，请稍后再试。"})
 		return
@@ -210,7 +251,6 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !passwordMatches(h.password, r.PostForm.Get("password")) {
-		h.limit.failure(key)
 		h.render(w, http.StatusUnauthorized, "login", loginView{Error: "密码不正确，请重试。"})
 		return
 	}
@@ -253,7 +293,7 @@ func (h *handler) refresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	snap, failed := h.check(r)
+	snap, failed := h.check(r.Context())
 	if failed {
 		http.Error(w, "refresh failed", http.StatusServiceUnavailable)
 		return
@@ -270,12 +310,10 @@ func (h *handler) apiStatus(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 		return
 	}
-	h.mu.Lock()
-	snap := h.last
-	h.mu.Unlock()
+	snap := h.lastSnapshot()
 	if snap == nil {
 		var failed bool
-		if snap, failed = h.check(r); failed || snap == nil {
+		if snap, failed = h.check(r.Context()); failed || snap == nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"error":"refresh_failed"}`))

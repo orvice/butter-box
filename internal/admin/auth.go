@@ -92,6 +92,11 @@ func (s *sessions) revoke(token string) {
 
 // limiter slows password guessing per client address. Behind a proxy all
 // clients may share an address, so the lock is short.
+//
+// Each attempt reserves its slot before the password is checked, in one
+// critical section, so a burst of concurrent guesses cannot exceed the limit:
+// at most maxFailures attempts are let through per window, and a successful
+// login clears the count.
 type limiter struct {
 	mu  sync.Mutex
 	now func() time.Time
@@ -108,30 +113,27 @@ func newLimiter(now func() time.Time) *limiter {
 	return &limiter{now: now, m: map[string]*attempts{}}
 }
 
-// allowed reports whether the client may try a password now.
-func (l *limiter) allowed(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	a := l.m[key]
-	return a == nil || !l.now().Before(a.until)
-}
-
-func (l *limiter) failure(key string) {
+// reserve claims one attempt for the client and reports whether it may go
+// ahead. The attempt that reaches the limit locks the client out.
+func (l *limiter) reserve(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if len(l.m) >= maxTracked {
-		for k, a := range l.m {
-			if now.After(a.until) && now.Sub(a.first) > failureWin {
-				delete(l.m, k)
+	a := l.m[key]
+	if a != nil && now.Before(a.until) {
+		return false
+	}
+	if a == nil || now.Sub(a.first) > failureWin {
+		if len(l.m) >= maxTracked {
+			for k, old := range l.m {
+				if !now.Before(old.until) && now.Sub(old.first) > failureWin {
+					delete(l.m, k)
+				}
+			}
+			if len(l.m) >= maxTracked {
+				return true // table full of live entries: do not track
 			}
 		}
-		if len(l.m) >= maxTracked {
-			return
-		}
-	}
-	a := l.m[key]
-	if a == nil || now.Sub(a.first) > failureWin {
 		a = &attempts{first: now}
 		l.m[key] = a
 	}
@@ -141,6 +143,7 @@ func (l *limiter) failure(key string) {
 		a.count = 0
 		a.first = now
 	}
+	return true
 }
 
 func (l *limiter) success(key string) {

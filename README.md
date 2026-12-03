@@ -340,22 +340,26 @@ docker run --rm -p 8080:8080 \
 
 Open `http://127.0.0.1:8080/admin/` (`/admin` redirects there). The page has its own password login and session cookie (`HttpOnly`, `SameSite=Strict`, `Secure` behind HTTPS, 12 hours, in memory). It does not share a session with Pi Web, does not accept the MCP bearer token, and never falls back to `PI_WEB_PASSWORD`; you may choose to set the same value for both, but it is configured separately. Repeated wrong passwords are rate-limited per client address. The page, the status endpoint (`GET /admin/api/status`, JSON) and the refresh endpoint all require the admin session. Terminate TLS in front of the box before exposing it.
 
-Without `ADMIN_PASSWORD` the page and all its routes answer `404`; they are still registered, so `/admin/` is never forwarded to Pi Web. `MCP_HTTP_PATH` cannot be `/admin` or under `/admin/`. The root page, `/mcp`, `/healthz` and the Pi, Cursor and Linear routes behave as before.
+Without `ADMIN_PASSWORD` the page and all its routes answer `404`; they are still registered, so `/admin/` is never forwarded to Pi Web. An existing deployment that serves MCP at exactly `/admin` or `/admin/` keeps working while `ADMIN_PASSWORD` is unset (no admin route is added); setting `ADMIN_PASSWORD` with such a path is refused at startup, and any other `MCP_HTTP_PATH` (including `/admin/mcp`) is fine. The root page, `/mcp`, `/healthz` and the Pi, Cursor and Linear routes behave as before.
 
 The build version comes from `-ldflags "-X github.com/orvice/butter-box/internal/admin.BuildVersion=..."` (the Dockerfile's `BUILD_VERSION` build argument, set to the commit by the publish workflow), then from the VCS revision Go embeds, and shows `未知` when neither exists.
 
 ### What it shows
 
-Every check is local and read-only. A check never calls a remote service, starts a session, runs a tool, installs or refreshes anything, or verifies a credential. There is no polling: it runs when the page loads and when you press 刷新状态. If a refresh fails, the previous result stays on screen with a notice.
+Every check is local and read-only. A check never calls a remote service, starts a session, runs a tool, installs or refreshes anything, or verifies a credential. There is no polling: it runs when the page loads and when you press 刷新状态. One check has a 15 second deadline that covers the CLI runs, the loopback request and the file reads; a check that cannot finish fails as a whole and the previous result stays on screen with a notice. Concurrent requests share one running check, no lock is held while it runs, and a request that gives up waiting does not cancel it.
 
 **本机服务** lists Pi Web, Pi API, Box MCP, Cursor API and Linear Agent with their purpose. The state comes from this instance's effective configuration and the routes it actually registered:
 
 | State | Meaning |
 |---|---|
-| 登录页可访问 | An unauthenticated request to the entry answered with a page (Pi Web only; one bare `GET` to `127.0.0.1:<PI_WEB_PORT>`, no credentials, redirects not followed). |
+| 登录页可访问 | The Pi Web entry answered `2xx` with an HTML page that has a password field. |
+| 跳转至登录 | The Pi Web entry redirected to a login or sign-in path on this host. The redirect is not followed, and a redirect to another host is not claimed as a login. |
+| 入口响应 | The Pi Web entry answered `2xx`/`3xx` and nothing more is known about what it served. |
 | 入口要求认证 | The entry is served and rejects callers without credentials (bearer token, or a webhook signature for Linear). A 401 means "protected", not "healthy". |
 | 未发现入口 | This instance does not serve it, for example the Cursor API when `CURSOR_API_ENABLED` is off. It is a configuration state, not a fault. Cursor CLI can be installed while the Cursor API is off. |
 | 无法判断 | A local check gave no usable answer (connection refused, timeout, 404 or 5xx from Pi Web). A 404 alone does not show a fault. |
+
+The Pi Web checks are one bare `GET /` to `127.0.0.1:<PI_WEB_PORT>`: no credentials, no proxy, redirects not followed, at most 64 KiB of an HTML body read.
 
 Box MCP expands to show what other agents can do on this box (**其他 Agent → 这台 Box**): the `ReadFile`, `WriteFile` and `ExecCommand` tools and the `exec_task` prompt. There is no run or test button. This is the opposite direction of the MCP servers Pi is configured to call.
 
@@ -369,7 +373,9 @@ The 本机认证 column says only what is configured on this machine, never whet
 | 未配置 | Every local place the CLI reads credentials from is empty or absent. Shown only when that is reliable. |
 | 无法判断 | There is no reliable side-effect-free local check, the config is unreadable, or the CLI did not run (timeout or error). |
 
-The checks look at file presence and size without reading credentials into the page: Pi `auth.json` or provider API-key variables; Codex `auth.json` or `OPENAI_API_KEY`; Cursor CLI `~/.config/cursor/auth.json` or `CURSOR_API_KEY`; OpenCode `auth.json` or provider variables; `gh` `hosts.yml` or token variables; `glab` `config.yml` token or token variables. Config that can hide credentials elsewhere (Pi `models.json`, Codex `config.toml`, an OpenCode config, a `glab` config without a token) yields 无法判断 rather than 未配置. `gog` keeps tokens in the platform keyring, which cannot be checked without running it, so it always shows 无法判断. `PI_BIN` selects the Pi executable that is checked.
+Credential files are opened only to see whether they hold an entry (a regular file under 1 MiB, never a FIFO or device); the values are not kept, shown or logged. A `{}` or pretty-printed empty file is not a credential. Positive evidence is: Pi `auth.json`, an inline `apiKey` in `models.json`, or any provider variable Pi documents (including `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `COPILOT_GITHUB_TOKEN`); Codex `auth.json` with an API key or tokens, or `OPENAI_API_KEY`; Cursor CLI `~/.config/cursor/auth.json` with a token, or `CURSOR_API_KEY`; OpenCode `auth.json` or provider variables; `gh` `hosts.yml` or token variables; `glab` `config.yml` token or token variables.
+
+Absence is only reported as 未配置 where every credential location is known: Codex (no `auth.json` entry, no key variable and no `config.toml`, which can select keyring storage or a custom provider), Cursor CLI (the two mechanisms above), `gh` and `glab` (with a `glab` config that has no token, such as keyring storage, being 无法判断). Pi and OpenCode accept ambient cloud credentials, `!command` keys and far more providers than can be listed, so without positive evidence they show 无法判断. A credential file that is unreadable, malformed or of an unknown shape is also 无法判断. `gog` keeps tokens in the platform keyring, which cannot be checked without running it, so it always shows 无法判断. `PI_BIN` selects the Pi executable that is checked.
 
 The **值得关注** counts (未安装, 认证未配置, 无法判断) are computed from this check's CLI results. The header shows the ButterBox build version, the Pi Web version (read from its installed `package.json`, or `未知`), and the time of the last check, with a **返回 Pi Web** link when Pi Web is enabled.
 
@@ -379,7 +385,7 @@ The page offers no CLI upgrade, login, or MCP or service start/stop.
 
 ### Verification
 
-`go test ./internal/admin ./internal/app` covers this feature with fixtures and fakes, with no real accounts, keys or network: closed-by-default routing and no fall-through to Pi Web, login and session behavior (wrong passwords, Pi Web credentials and the MCP token do not work), the seven CLI states, timeout/failure/unreadable paths, secret filtering for CLI output and Pi configuration, the five service states, refresh failure keeping the last result, and unchanged existing routes.
+`go test ./internal/admin ./internal/app` covers this feature with fixtures and fakes, with no real accounts, keys or network: closed-by-default routing and no fall-through to Pi Web, login and session behavior (wrong passwords, Pi Web credentials and the MCP token do not work), the seven CLI states, timeout/failure/unreadable paths, secret filtering for CLI output and Pi configuration, the service states (including the Pi Web evidence labels), refresh failure and hung checks keeping the last result, concurrent login attempts staying within the rate limit, and unchanged existing routes.
 
 ## MCP Server JSON Example
 

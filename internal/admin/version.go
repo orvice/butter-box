@@ -2,7 +2,6 @@ package admin
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -90,8 +89,8 @@ func piWebVersion(lookPath func(string) (string, error)) string {
 }
 
 func readPackageVersion(path string) (string, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > maxConfigBytes {
+	data, err := readRegular(path, maxConfigBytes)
+	if err != nil {
 		return "", false
 	}
 	var pkg struct {

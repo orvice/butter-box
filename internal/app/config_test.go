@@ -154,18 +154,30 @@ func TestLoadConfig_AdminPassword(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_MCPPathCannotShadowAdmin(t *testing.T) {
+func TestLoadConfig_MCPPathAndAdmin(t *testing.T) {
 	t.Setenv("MCP_AUTH_TOKEN", "box-token")
-	for _, path := range []string{"/admin", "/admin/", "/admin/mcp"} {
-		t.Setenv("MCP_HTTP_PATH", path)
-		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "/admin/") {
-			t.Errorf("MCP_HTTP_PATH=%q: err = %v, want a conflict error", path, err)
-		}
-	}
-	for _, path := range []string{"/mcp", "/administrator", "/api/admin"} {
+
+	// Admin off: every earlier MCP_HTTP_PATH keeps working, /admin included.
+	t.Setenv("ADMIN_PASSWORD", "")
+	for _, path := range []string{"/admin", "/admin/", "/admin/mcp", "/mcp", "/administrator"} {
 		t.Setenv("MCP_HTTP_PATH", path)
 		if _, err := LoadConfig(); err != nil {
-			t.Errorf("MCP_HTTP_PATH=%q: %v", path, err)
+			t.Errorf("admin off, MCP_HTTP_PATH=%q: %v", path, err)
+		}
+	}
+
+	// Admin on: only the exact routes the page registers collide.
+	t.Setenv("ADMIN_PASSWORD", "admin-secret")
+	for _, path := range []string{"/admin", "/admin/"} {
+		t.Setenv("MCP_HTTP_PATH", path)
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "ADMIN_PASSWORD") {
+			t.Errorf("admin on, MCP_HTTP_PATH=%q: err = %v, want a collision error", path, err)
+		}
+	}
+	for _, path := range []string{"/admin/mcp", "/mcp", "/administrator", "/api/admin"} {
+		t.Setenv("MCP_HTTP_PATH", path)
+		if _, err := LoadConfig(); err != nil {
+			t.Errorf("admin on, MCP_HTTP_PATH=%q: %v", path, err)
 		}
 	}
 }

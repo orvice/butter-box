@@ -3,15 +3,12 @@ package admin
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 )
-
-const maxConfigBytes = 1 << 20
 
 var (
 	// mcpNameRe matches the server names Pi accepts; Pi skips other entries.
@@ -52,16 +49,11 @@ func readPiConfig(getenv func(string) string, home string) PiConfig {
 }
 
 func readJSONFile(path string, v any) ConfigRead {
-	f, err := os.Open(path)
+	data, err := readRegular(path, maxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ConfigMissing
 		}
-		return ConfigUnreadable
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
-	if err != nil || len(data) > maxConfigBytes {
 		return ConfigUnreadable
 	}
 	if err := json.Unmarshal(data, v); err != nil {

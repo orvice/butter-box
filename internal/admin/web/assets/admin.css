@@ -132,8 +132,8 @@ main { max-width: 1280px; margin: 0 auto; padding: 0 24px 32px; }
   background: var(--surface-high); color: var(--text-dim);
 }
 .pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--outline); }
-.st-login_page, .au-configured_unverified { background: #2b2619; color: #f0d58a; }
-.st-login_page .pill-dot, .au-configured_unverified .pill-dot { background: var(--butter); }
+.st-login_page, .st-login_redirect, .st-responds, .au-configured_unverified { background: #2b2619; color: #f0d58a; }
+.st-login_page .pill-dot, .st-login_redirect .pill-dot, .st-responds .pill-dot, .au-configured_unverified .pill-dot { background: var(--butter); }
 .st-requires_auth { background: var(--secondary-bg); color: #d8d4ca; }
 .st-requires_auth .pill-dot { background: var(--secondary); }
 .st-not_found { background: var(--surface-high); color: var(--text-dim); }

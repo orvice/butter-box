@@ -119,8 +119,9 @@ func LoadConfig() (*Config, error) {
 		return nil, err
 	}
 
-	if reservedAdminPath(httpPath) {
-		return nil, fmt.Errorf("MCP_HTTP_PATH %q conflicts with the /admin/ status page routes", httpPath)
+	adminPassword := strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))
+	if adminPassword != "" && collidesWithAdmin(httpPath) {
+		return nil, fmt.Errorf("MCP_HTTP_PATH %q collides with the /admin/ status page; choose another path or unset ADMIN_PASSWORD", httpPath)
 	}
 
 	token := strings.TrimSpace(os.Getenv("MCP_AUTH_TOKEN"))
@@ -140,14 +141,16 @@ func LoadConfig() (*Config, error) {
 		PiAPI:        piAPI,
 		Cursor:       cursorAPI,
 		Linear:       linear,
-		Admin:        AdminConfig{Password: strings.TrimSpace(os.Getenv("ADMIN_PASSWORD"))},
+		Admin:        AdminConfig{Password: adminPassword},
 	}, nil
 }
 
-// reservedAdminPath reports whether path would collide with the /admin and
-// /admin/ routes, which are always registered.
-func reservedAdminPath(path string) bool {
-	return path == "/admin" || strings.HasPrefix(path, "/admin/")
+// collidesWithAdmin reports whether path is exactly one of the two routes the
+// admin page registers. Deeper paths such as /admin/mcp do not collide: the
+// more specific pattern wins. An existing deployment that uses /admin for MCP
+// keeps working as long as ADMIN_PASSWORD stays unset.
+func collidesWithAdmin(path string) bool {
+	return path == "/admin" || path == "/admin/"
 }
 
 // loadPiAPIConfig reads the pi session manager settings; managerNeeded
